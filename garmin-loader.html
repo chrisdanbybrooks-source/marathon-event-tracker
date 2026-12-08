@@ -1,0 +1,392 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="theme-color" content="#2563eb" />
+  <title>Garmin ZIP Loader — Marathon Event Manager</title>
+  <style>
+    :root { color-scheme: light; font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: #1e293b; background: #f1f5f9; }
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 24px 14px 48px; }
+    main { width: min(760px, 100%); margin: 0 auto; }
+    header, section { background: #fff; border-radius: 16px; box-shadow: 0 8px 26px #0f172a12; padding: 22px; margin-bottom: 16px; }
+    h1 { margin: 0 0 6px; color: #1d4ed8; font-size: clamp(1.45rem, 4vw, 2rem); }
+    h2 { margin: 0 0 12px; font-size: 1.08rem; }
+    p { line-height: 1.55; }
+    .muted { color: #64748b; }
+    .warning { border-left: 4px solid #f59e0b; background: #fffbeb; padding: 12px 14px; border-radius: 8px; }
+    .info { border-left: 4px solid #3b82f6; background: #eff6ff; padding: 12px 14px; border-radius: 8px; }
+    .steps { display: grid; gap: 16px; }
+    label { font-weight: 650; display: block; margin-bottom: 8px; }
+    input[type=file] { width: 100%; padding: 12px; border: 1px solid #cbd5e1; border-radius: 9px; background: #fff; }
+    button, .button-link { display: inline-block; border: 0; border-radius: 9px; background: #2563eb; color: #fff; padding: 11px 16px; font: inherit; font-weight: 650; cursor: pointer; text-decoration: none; }
+    button.secondary, .button-link.secondary { background: #e2e8f0; color: #1e293b; }
+    button:disabled { cursor: not-allowed; opacity: .5; }
+    .row { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+    .selection { margin: 8px 0 0; min-height: 1.4em; color: #475569; overflow-wrap: anywhere; }
+    .file-list { margin: 12px 0 0; padding-left: 22px; }
+    .file-list li { margin: 6px 0; overflow-wrap: anywhere; }
+    progress { width: 100%; height: 16px; margin-top: 12px; accent-color: #2563eb; }
+    #progressArea { display: none; }
+    #result { white-space: pre-wrap; overflow-wrap: anywhere; }
+    footer { text-align: center; padding: 4px; }
+    @media (max-width: 520px) { body { padding: 12px 8px 32px; } header, section { padding: 17px; } }
+  </style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Garmin ZIP Loader</h1>
+    <div>Marathon Event Manager v5.1</div>
+    <p class="muted">Choose a Garmin export ZIP and a destination folder. The loader extracts the archive into a new folder and imports the latest five fitness files using the app’s existing Garmin JSON importer.</p>
+    <p id="profileLine" class="info" aria-live="polite"></p>
+    <p id="originWarning" class="warning" style="display:none"></p>
+  </header>
+
+  <section class="steps">
+    <div>
+      <h2>1. Choose the Garmin ZIP file</h2>
+      <input id="zipFile" type="file" accept=".zip,application/zip" />
+      <p id="zipName" class="selection"></p>
+    </div>
+
+    <div>
+      <h2>2. Choose where to extract it</h2>
+      <p class="muted">Choose a parent folder such as your Garmin Data folder. The loader creates a new dated subfolder and preserves the ZIP’s folder structure, so it won’t overwrite the original extracted files.</p>
+      <div class="row"><button id="chooseFolder" class="secondary" type="button">Choose destination folder</button></div>
+      <p id="folderName" class="selection">No destination folder selected.</p>
+    </div>
+
+    <div>
+      <h2>3. Extract and import</h2>
+      <p>The loader selects the newest date range for each file type: Endurance Score, Acute Training Load, Max MET / VO₂ Max, Training Readiness, and Health Status.</p>
+      <button id="startButton" type="button" disabled>Extract ZIP and import latest files</button>
+      <div id="progressArea" aria-live="polite">
+        <p id="progressText">Preparing…</p>
+        <progress id="progressBar" max="100" value="0"></progress>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>Import summary</h2>
+    <p id="result" class="muted" aria-live="polite">No import has been run yet.</p>
+    <ul id="selectedFiles" class="file-list"></ul>
+  </section>
+
+  <section class="info">
+    <strong>Before importing:</strong> make sure the tracker is showing the right profile and has loaded that profile’s backup. The profiles share this browser’s working storage, so the loader adds data to whichever profile is currently active. After importing, return to the tracker, refresh it to update the charts, and choose <strong>Upload Backup</strong> to sync the data to that profile’s GitHub repository. The loader does not upload to GitHub by itself.
+  </section>
+
+  <footer><a class="button-link secondary" href="./index.html">Return to the tracker</a></footer>
+</main>
+
+<input id="fitnessImport" type="file" accept=".json" hidden />
+
+<script>
+  // Small storage adapters used by the same fitness.js import routines as the tracker.
+  function safeStorageGet(key) { return localStorage.getItem(key); }
+  function safeStorageSet(key, value) { localStorage.setItem(key, value); }
+  function safeJsonParse(value) {
+    if (value == null) return null;
+    try { return JSON.parse(value); } catch { return null; }
+  }
+  function saveFitnessMetrics(data) {
+    safeStorageSet("fitnessMetrics", JSON.stringify(data));
+  }
+  // Charts are not part of this utility page; the underlying importer calls this after each file.
+  function displayFitnessMetrics() {}
+</script>
+<script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
+<script src="./assets/fitness.js"></script>
+<script>
+  const GARMIN_FILE_TYPES = [
+    {
+      key: "endurance",
+      label: "Endurance Score",
+      folder: "DI_CONNECT/DI-Connect-Metrics/",
+      pattern: /^EnduranceScore_(\d{8})_(\d{8})_([^/]+)\.json$/,
+      isValid: data => Array.isArray(data) && data.length > 0 && data[0].overallScore !== undefined && data[0].classification !== undefined && data[0].enduranceScoreContributor !== undefined
+    },
+    {
+      key: "trainingLoad",
+      label: "Acute Training Load",
+      folder: "DI_CONNECT/DI-Connect-Metrics/",
+      pattern: /^MetricsAcuteTrainingLoad_(\d{8})_(\d{8})_([^/]+)\.json$/,
+      isValid: data => Array.isArray(data) && data.length > 0 && data[0].dailyTrainingLoadAcute !== undefined && data[0].calendarDate
+    },
+    {
+      key: "vo2",
+      label: "Max MET / VO₂ Max",
+      folder: "DI_CONNECT/DI-Connect-Metrics/",
+      pattern: /^MetricsMaxMetData_(\d{8})_(\d{8})_([^/]+)\.json$/,
+      isValid: data => Array.isArray(data) && data.length > 0 && data[0].vo2MaxValue !== undefined && data[0].calendarDate
+    },
+    {
+      key: "readiness",
+      label: "Training Readiness",
+      folder: "DI_CONNECT/DI-Connect-Metrics/",
+      pattern: /^TrainingReadinessDTO_(\d{8})_(\d{8})_([^/]+)\.json$/,
+      isValid: data => Array.isArray(data) && data.length > 0 && data[0].score !== undefined && data[0].calendarDate
+    },
+    {
+      key: "health",
+      label: "Health Status",
+      folder: "DI_CONNECT/DI-Connect-Wellness/",
+      pattern: /^(\d{4}-\d{2}-\d{2})_(\d{4}-\d{2}-\d{2})_([^/]+)_healthStatusData\.json$/,
+      isValid: data => Array.isArray(data) && data.length > 0 && data[0].calendarDate && Array.isArray(data[0].metrics)
+    }
+  ];
+
+  let selectedZip = null;
+  let destinationHandle = null;
+  const zipInput = document.getElementById("zipFile");
+  const chooseFolderButton = document.getElementById("chooseFolder");
+  const startButton = document.getElementById("startButton");
+  const resultNode = document.getElementById("result");
+  const fileList = document.getElementById("selectedFiles");
+  const folderPickerSupported = typeof window.showDirectoryPicker === "function";
+
+  const savedProfile = (() => {
+    try { return localStorage.getItem("userProfile") || "James"; }
+    catch { return "unavailable"; }
+  })();
+  document.getElementById("profileLine").textContent = `Current tracker profile: ${savedProfile}. Check that this is the intended profile before importing; the loader adds metrics to the current browser working copy.`;
+
+  const originWarning = document.getElementById("originWarning");
+  if (location.protocol === "file:") {
+    originWarning.style.display = "block";
+    originWarning.textContent = "Open this loader from the same HTTPS website as the tracker (for example, your GitHub Pages address followed by /garmin-loader.html). Opening this HTML directly from Finder will use a different browser storage area, so the tracker may not see the imported data.";
+  } else if (!folderPickerSupported) {
+    originWarning.style.display = "block";
+    originWarning.textContent = "This browser cannot write an extracted ZIP into a chosen folder. Open this page in a desktop Chromium-based browser such as Chrome or Edge to use the folder extraction feature.";
+  }
+
+  chooseFolderButton.disabled = !folderPickerSupported || location.protocol === "file:";
+  if (!folderPickerSupported) chooseFolderButton.textContent = "Folder selection needs Chrome or Edge";
+
+  function updateStartAvailability() {
+    startButton.disabled = !selectedZip || !destinationHandle || !folderPickerSupported || location.protocol === "file:";
+  }
+
+  zipInput.addEventListener("change", () => {
+    selectedZip = zipInput.files && zipInput.files[0] ? zipInput.files[0] : null;
+    document.getElementById("zipName").textContent = selectedZip
+      ? `${selectedZip.name} (${(selectedZip.size / 1024 / 1024).toFixed(1)} MB)`
+      : "No ZIP selected.";
+    updateStartAvailability();
+  });
+
+  chooseFolderButton.addEventListener("click", async () => {
+    try {
+      destinationHandle = await window.showDirectoryPicker({ mode: "readwrite", id: "garmin-export-destination" });
+      document.getElementById("folderName").textContent = `Destination: ${destinationHandle.name}`;
+      updateStartAvailability();
+    } catch (error) {
+      if (error.name !== "AbortError") showError(error);
+    }
+  });
+
+  function dateSortValue(value) { return value.replace(/-/g, ""); }
+
+  function findLatestFile(zip, type) {
+    const candidates = [];
+    for (const [path, entry] of Object.entries(zip.files)) {
+      if (entry.dir || !path.startsWith(type.folder)) continue;
+      const basename = path.slice(type.folder.length);
+      const match = basename.match(type.pattern);
+      if (!match) continue;
+      candidates.push({
+        path,
+        entry,
+        basename,
+        fromDate: dateSortValue(match[1]),
+        toDate: dateSortValue(match[2])
+      });
+    }
+    if (!candidates.length) throw new Error(`No ${type.label} JSON file was found in ${type.folder}.`);
+    candidates.sort((a, b) => b.toDate.localeCompare(a.toDate) || b.fromDate.localeCompare(a.fromDate) || a.basename.localeCompare(b.basename));
+    const latest = candidates[0];
+    const ties = candidates.filter(file => file.fromDate === latest.fromDate && file.toDate === latest.toDate);
+    if (ties.length > 1) {
+      throw new Error(`More than one ${type.label} file has the newest date range (${latest.fromDate} to ${latest.toDate}). Please remove the duplicate account file or ask for help.`);
+    }
+    return { ...latest, type };
+  }
+
+  async function readAndValidateLatestFiles(zip) {
+    const selected = [];
+    for (const type of GARMIN_FILE_TYPES) {
+      const candidate = findLatestFile(zip, type);
+      const text = await candidate.entry.async("string");
+      let data;
+      try { data = JSON.parse(text); }
+      catch { throw new Error(`${candidate.basename} is not valid JSON.`); }
+      if (!type.isValid(data)) throw new Error(`${candidate.basename} does not match the expected ${type.label} JSON format.`);
+      selected.push({ ...candidate, text, data });
+    }
+    return selected;
+  }
+
+  function getSafeParts(path) {
+    const normalised = path.replace(/\\/g, "/");
+    if (normalised.startsWith("/") || /^[a-z]:/i.test(normalised)) return null;
+    const parts = normalised.split("/").filter(Boolean);
+    if (!parts.length || parts.some(part => part === "." || part === "..")) return null;
+    return parts;
+  }
+
+  async function writeArchiveFile(rootHandle, entry) {
+    const parts = getSafeParts(entry.name);
+    if (!parts) return false;
+    const filename = parts.pop();
+    let directory = rootHandle;
+    for (const part of parts) directory = await directory.getDirectoryHandle(part, { create: true });
+    const target = await directory.getFileHandle(filename, { create: true });
+    const writable = await target.createWritable();
+    try {
+      const contents = await entry.async("uint8array");
+      await writable.write(contents);
+      await writable.close();
+    } catch (error) {
+      try { await writable.abort(); } catch {}
+      throw error;
+    }
+    return true;
+  }
+
+  async function extractArchive(zip, parentHandle) {
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+    const outputName = `Garmin Export ${stamp}`;
+    const outputHandle = await parentHandle.getDirectoryHandle(outputName, { create: true });
+    const entries = Object.values(zip.files).filter(entry => !entry.dir);
+    let extracted = 0;
+    let skippedUnsafe = 0;
+    const progress = document.getElementById("progressBar");
+    const progressText = document.getElementById("progressText");
+    for (let index = 0; index < entries.length; index++) {
+      const entry = entries[index];
+      progressText.textContent = `Extracting ${index + 1} of ${entries.length}: ${entry.name}`;
+      const written = await writeArchiveFile(outputHandle, entry, progressText);
+      if (written) extracted++; else skippedUnsafe++;
+      progress.value = Math.round(((index + 1) / entries.length) * 85);
+    }
+    return { outputName, extracted, skippedUnsafe };
+  }
+
+  function importOneUsingCurrentProcess(fileInfo) {
+    return new Promise((resolve, reject) => {
+      const input = document.getElementById("fitnessImport");
+      const transfer = new DataTransfer();
+      transfer.items.add(new File([fileInfo.text], fileInfo.basename, { type: "application/json" }));
+      input.files = transfer.files;
+
+      const messages = [];
+      const originalAlert = window.alert;
+      const OriginalFileReader = window.FileReader;
+      const startingCount = getFitnessMetrics().imports.length;
+      let completed = false;
+      const timeout = setTimeout(() => finish(new Error(`Timed out while importing ${fileInfo.basename}.`)), 30000);
+
+      function finish(error) {
+        if (completed) return;
+        completed = true;
+        clearTimeout(timeout);
+        window.alert = originalAlert;
+        window.FileReader = OriginalFileReader;
+        if (error) { reject(error); return; }
+        const imports = getFitnessMetrics().imports;
+        if (imports.length <= startingCount) {
+          reject(new Error(messages.join("\n") || `The current importer did not accept ${fileInfo.basename}.`));
+          return;
+        }
+        resolve(messages);
+      }
+
+      window.alert = message => messages.push(String(message));
+      window.FileReader = class extends OriginalFileReader {
+        readAsText(blob, encoding) {
+          this.addEventListener("loadend", () => finish(), { once: true });
+          this.addEventListener("error", () => finish(this.error || new Error(`Could not read ${fileInfo.basename}.`)), { once: true });
+          return super.readAsText(blob, encoding);
+        }
+      };
+
+      try { importGarminMetrics(); }
+      catch (error) { finish(error); }
+    });
+  }
+
+  function showError(error) {
+    document.getElementById("progressArea").style.display = "none";
+    resultNode.textContent = `The loader could not finish.\n\n${error.message || error}`;
+    resultNode.className = "warning";
+    startButton.disabled = false;
+  }
+
+  startButton.addEventListener("click", async () => {
+    if (!selectedZip || !destinationHandle || typeof window.JSZip === "undefined") {
+      showError(new Error("Choose a ZIP file and destination folder first. If the ZIP library did not load, check your internet connection and reload this page."));
+      return;
+    }
+    startButton.disabled = true;
+    chooseFolderButton.disabled = true;
+    zipInput.disabled = true;
+    document.getElementById("progressArea").style.display = "block";
+    document.getElementById("progressBar").value = 0;
+    resultNode.className = "muted";
+    resultNode.textContent = "Reading the ZIP archive…";
+    fileList.replaceChildren();
+
+    let previousFitness = null;
+    let fitnessSnapshotTaken = false;
+    let outputHandle = null;
+    try {
+      const zip = await JSZip.loadAsync(selectedZip);
+      document.getElementById("progressText").textContent = "Finding the newest file for each Garmin metric…";
+      const selected = await readAndValidateLatestFiles(zip);
+      document.getElementById("progressBar").value = 5;
+
+      document.getElementById("progressText").textContent = "Extracting the Garmin archive to a new folder…";
+      const extraction = await extractArchive(zip, destinationHandle);
+      outputHandle = extraction.outputName;
+
+      for (const item of selected) {
+        const li = document.createElement("li");
+        li.textContent = `${item.type.label}: ${item.basename} (${item.fromDate} to ${item.toDate})`;
+        fileList.appendChild(li);
+      }
+
+      previousFitness = localStorage.getItem("fitnessMetrics");
+      fitnessSnapshotTaken = true;
+      const importerSummaries = [];
+      for (let index = 0; index < selected.length; index++) {
+        const item = selected[index];
+        document.getElementById("progressText").textContent = `Importing ${index + 1} of ${selected.length}: ${item.basename}`;
+        const messages = await importOneUsingCurrentProcess(item);
+        importerSummaries.push(`${item.type.label}: ${messages.join("; ") || "Imported."}`);
+        document.getElementById("progressBar").value = 85 + Math.round(((index + 1) / selected.length) * 15);
+      }
+
+      const extractedFolder = `${destinationHandle.name}/${outputHandle}`;
+      const currentProfile = localStorage.getItem("userProfile") || "James";
+      resultNode.className = "info";
+      resultNode.textContent = `Done. Extracted ${extraction.extracted} files to “${extractedFolder}”.${extraction.skippedUnsafe ? ` Skipped ${extraction.skippedUnsafe} unsafe archive path(s).` : ""}\n\nImported using the tracker's existing Garmin JSON process for profile ${currentProfile}:\n${importerSummaries.map(line => `• ${line}`).join("\n")}\n\nThe fitness data is now in this browser’s local storage. Open the tracker and select Upload Backup to save it to GitHub.`;
+      document.getElementById("progressText").textContent = "Extraction and import complete.";
+    } catch (error) {
+      if (fitnessSnapshotTaken) {
+        if (previousFitness !== null) localStorage.setItem("fitnessMetrics", previousFitness);
+        else localStorage.removeItem("fitnessMetrics");
+      }
+      showError(error);
+      if (outputHandle) resultNode.textContent += `\n\nThe archive was extracted to “${destinationHandle.name}/${outputHandle}”; extracted files have been left in place.`;
+    } finally {
+      chooseFolderButton.disabled = !folderPickerSupported || location.protocol === "file:";
+      zipInput.disabled = false;
+      updateStartAvailability();
+    }
+  });
+</script>
+</body>
+</html>
